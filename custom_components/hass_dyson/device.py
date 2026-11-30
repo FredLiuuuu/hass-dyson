@@ -37,7 +37,7 @@ import socket
 import threading
 import time
 import uuid
-from collections.abc import Callable
+from collections.abc import Awaitable, Callable
 from datetime import datetime as dt
 from typing import Any
 
@@ -210,6 +210,14 @@ class DysonDevice:
         self._connection_callbacks: list[Callable[[], None]] = []
         self._local_connect_block_until = 0.0
         self._local_failure_count = 0
+        # Fetches new AWS IoT credentials (set by the coordinator for cloud
+        # devices). The token expires after some days, so a reconnect with
+        # the token fetched at setup eventually fails for good.
+        self._cloud_credential_refresher: (
+            Callable[[], Awaitable[tuple[str | None, str | None]]] | None
+        ) = None
+        self._last_cloud_credential_refresh = 0.0
+        self._cloud_credential_refresh_interval = 300.0
 
         # Heartbeat mechanism to keep device active and get regular updates
         self._heartbeat_interval = 30.0  # Send REQUEST-CURRENT-STATE every 30 seconds
@@ -1242,6 +1250,61 @@ class DysonDevice:
         )
         return False
 
+    def set_cloud_credential_refresher(
+        self,
+        refresher: Callable[[], Awaitable[tuple[str | None, str | None]]] | None,
+    ) -> None:
+        """Register a callable that fetches new AWS IoT credentials.
+
+        It must return ``(cloud_host, cloud_credential_json)``.
+        """
+        self._cloud_credential_refresher = refresher
+
+    async def _async_refresh_cloud_credentials(self) -> bool:
+        """Fetch new cloud credentials after a failed reconnect.
+
+        Returns True when new credentials were stored, so the caller can retry
+        at once. Rate-limited, and never raises: on any problem the device keeps
+        its current credentials and the normal retry loop carries on.
+        """
+        if (
+            self._cloud_credential_refresher is None
+            or self.connection_type == "local_only"
+        ):
+            return False
+        now = time.time()
+        if (
+            now - self._last_cloud_credential_refresh
+            < self._cloud_credential_refresh_interval
+        ):
+            return False
+        self._last_cloud_credential_refresh = now
+
+        try:
+            cloud_host, cloud_credential = await self._cloud_credential_refresher()
+        except Exception as err:  # noqa: BLE001 - keep the retry loop alive
+            _LOGGER.warning(
+                "Could not fetch new cloud credentials for %s: %s",
+                self._log_serial,
+                err,
+            )
+            return False
+
+        if not cloud_host or not cloud_credential:
+            _LOGGER.warning(
+                "Dyson API returned no usable cloud credentials for %s",
+                self._log_serial,
+            )
+            return False
+        if cloud_host == self.cloud_host and cloud_credential == self.cloud_credential:
+            _LOGGER.debug("Cloud credentials for %s are unchanged", self._log_serial)
+            return False
+
+        self.cloud_host = cloud_host
+        self.cloud_credential = cloud_credential
+        _LOGGER.info("Fetched new cloud credentials for %s", self._log_serial)
+        return True
+
     def _cancel_reconnect_task(self) -> None:
         """Cancel any queued automatic reconnect attempt."""
         if self._reconnect_task and not self._reconnect_task.done():
@@ -1285,6 +1348,9 @@ class DysonDevice:
                     self._log_serial,
                 )
                 success = await self.connect(force=True)
+                if not success and await self._async_refresh_cloud_credentials():
+                    # The cloud token may have expired; retry with the new one.
+                    success = await self.connect(force=True)
                 if success:
                     _LOGGER.info(
                         "Automatic reconnect succeeded for %s", self._log_serial
