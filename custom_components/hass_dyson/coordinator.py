@@ -21,6 +21,7 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import json
 import logging
 import re
 import time
@@ -1600,6 +1601,41 @@ class DysonDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
             "cloud_credentials": cloud_credentials,
         }
 
+    @staticmethod
+    def _build_cloud_credential_data(cloud_credentials: dict) -> str | None:
+        """Return the AWS IoT credential JSON the device uses, or None."""
+        cloud_host = cloud_credentials.get("cloud_host")
+        creds = cloud_credentials.get("cloud_credentials") or {}
+        if (
+            cloud_host
+            and creds.get("client_id")
+            and creds.get("token_value")
+            and creds.get("token_signature")
+        ):
+            _LOGGER.debug("Created cloud credential data structure for AWS IoT")
+            return json.dumps(creds)
+        return None
+
+    async def _async_fetch_cloud_credential_data(
+        self,
+    ) -> tuple[str | None, str | None]:
+        """Fetch new AWS IoT credentials from the Dyson API.
+
+        Returns ``(cloud_host, cloud_credential_json)``. Either is None when the
+        API gave nothing usable; the device then keeps its current credentials.
+        """
+        cloud_client = await self._authenticate_cloud_client()
+        try:
+            cloud_credentials = await self._extract_cloud_credentials(
+                cloud_client, None
+            )
+        finally:
+            await cloud_client.close()
+        return (
+            cloud_credentials.get("cloud_host"),
+            self._build_cloud_credential_data(cloud_credentials),
+        )
+
     async def _create_cloud_device(
         self, device_info, mqtt_credentials, cloud_credentials
     ) -> None:
@@ -1611,20 +1647,8 @@ class DysonDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         connection_type = self._get_effective_connection_type()
 
         # Create cloud credential structure for AWS IoT if available
-        cloud_credential_data = None
         cloud_host = cloud_credentials.get("cloud_host")
-        creds = cloud_credentials.get("cloud_credentials", {})
-
-        if (
-            cloud_host
-            and creds.get("client_id")
-            and creds.get("token_value")
-            and creds.get("token_signature")
-        ):
-            import json
-
-            cloud_credential_data = json.dumps(creds)
-            _LOGGER.debug("Created cloud credential data structure for AWS IoT")
+        cloud_credential_data = self._build_cloud_credential_data(cloud_credentials)
 
         # Validate credentials: if no local MQTT password, must have cloud credentials
         mqtt_password = mqtt_credentials["mqtt_password"]
@@ -1679,6 +1703,14 @@ class DysonDataUpdateCoordinator(DataUpdateCoordinator[dict[str, Any]]):
         # Set firmware version in the device for proper device info
         if self._firmware_version != "Unknown":
             self.device.set_firmware_version(self._firmware_version)
+
+        # The AWS IoT token expires (after about 8 days on an RB05) and the cloud closes
+        # each connection after 24 hours. Let the device fetch a new token when
+        # a cloud reconnect fails, instead of retrying the expired one forever.
+        if cloud_credential_data:
+            self.device.set_cloud_credential_refresher(
+                self._async_fetch_cloud_credential_data
+            )
 
         # Let DysonDevice handle the connection
         connected = await self.device.connect(force=True)
